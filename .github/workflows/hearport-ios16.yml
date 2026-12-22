@@ -1,0 +1,83 @@
+name: HearPort iOS 16 USB test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/hearport-ios16.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: lsy223622/HearPort
+          ref: a38da6104bae55da33eabbc743ed80d0c54ea1e6
+          persist-credentials: false
+      - name: Apply experimental iOS 16 transport patch
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('ios/HearPortReceiver/Sources/HearPortReceiver/QuicReceiver.swift')
+          src = p.read_text()
+          a = src.index('        quicOptions.isDatagram = true')
+          b = src.index('        quicOptions.initialMaxStreamsUnidirectional', a)
+          patch = '''        // Experimental iOS 16 workaround (2026-12-22): create a stream-based
+                  // multiplex group for reliable USB audio without datagram negotiation.
+                  if #available(iOS 17.0, *) {
+                      quicOptions.isDatagram = true
+                      quicOptions.maxDatagramFrameSize = 65_535
+                  } else {
+                      quicOptions.isDatagram = false
+                      if audioMode != .reliable {
+                          quicOptions.maxDatagramFrameSize = 65_535
+                      }
+                  }
+          '''
+          p.write_text(src[:a] + patch + src[b:])
+          PY
+          git diff --check
+          git diff
+      - name: Build arm64 dependencies
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch_opus.py
+          cmake -S ios/HearPortReceiver/Vendor/opus -B out/opus/ios-arm64 -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/ios/HearPortApp/ThirdParty/opus" -DCMAKE_INSTALL_LIBDIR=lib -DOPUS_BUILD_SHARED_LIBRARY=OFF -DOPUS_BUILD_TESTING=OFF -DBUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_DRED=OFF -DOPUS_OSCE=OFF
+          cmake --build out/opus/ios-arm64 --config Release --parallel 4
+          cmake --install out/opus/ios-arm64
+          brew install xcodegen
+          rustup target add aarch64-apple-ios
+          cargo build --locked --manifest-path security/spake2-provider/Cargo.toml --release --target aarch64-apple-ios
+          cp security/spake2-provider/target/aarch64-apple-ios/release/libhearport_spake2_provider.a ios/HearPortApp/ThirdParty/
+          python3 scripts/collect_notices.py --target aarch64-apple-ios --output-dir ios/HearPortApp/Resources/ThirdPartyNotices
+      - name: Build and check iPhone IPA
+        run: |
+          set -euo pipefail
+          (cd ios/HearPortApp && xcodegen generate)
+          archive="$RUNNER_TEMP/HearPort.xcarchive"
+          xcodebuild -project ios/HearPortApp/HearPort.xcodeproj -scheme HearPort -configuration Release -destination 'generic/platform=iOS' -archivePath "$archive" CURRENT_PROJECT_VERSION="$((10000+GITHUB_RUN_NUMBER))" HEARPORT_BUILD_ID="ios16-usb-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" DEBUG_INFORMATION_FORMAT=dwarf-with-dsym CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO archive
+          app="$archive/Products/Applications/HearPort.app"
+          python3 - "$app/Info.plist" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], 'rb') as f: info = plistlib.load(f)
+          assert 1 in info['UIDeviceFamily']
+          assert tuple(map(int,info['MinimumOSVersion'].split('.'))) <= (16,5,0)
+          assert info['CFBundleIdentifier'] == 'com.lsy223622.HearPort'
+          PY
+          mkdir "$RUNNER_TEMP/Payload"
+          cp -R "$app" "$RUNNER_TEMP/Payload/HearPort.app"
+          cd "$RUNNER_TEMP"
+          ditto -c -k --keepParent Payload HearPort-iOS16-USB.ipa
+          unzip -tq HearPort-iOS16-USB.ipa
+          shasum -a 256 HearPort-iOS16-USB.ipa > SHA256.txt
+          ditto -c -k --keepParent "$archive/dSYMs" Symbols.zip
+      - uses: actions/upload-artifact@v6
+        with:
+          name: HearPort-iOS16-USB
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/HearPort-iOS16-USB.ipa
+            ${{ runner.temp }}/SHA256.txt
+            ${{ runner.temp }}/Symbols.zip
