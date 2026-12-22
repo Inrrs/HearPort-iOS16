@@ -159,6 +159,22 @@ jobs:
           }
           ''' + src[b:]
 
+          # 4) iOS 16.5 cannot open a control stream from the tunnel's own
+          #    options object (it stays in "preparing" forever), so inherit the
+          #    group's parameters instead.
+          a = src.index('        guard let control = NWConnection(from: connectionGroup, using: options) else {')
+          b = src.index('\n', a) + 1
+          src = src[:a] + '''        let control: NWConnection?
+          if #available(iOS 17.0, *) {
+              control = NWConnection(from: connectionGroup, using: options)
+          } else {
+              // iOS 16.5: inherit the group's parameters instead of reusing
+              // the tunnel options object.
+              control = NWConnection(from: connectionGroup)
+          }
+          guard let control else {
+          ''' + src[b:]
+
           assert 'as! NWProtocolQUIC.Options' not in src
           p.write_text(src)
           PY
