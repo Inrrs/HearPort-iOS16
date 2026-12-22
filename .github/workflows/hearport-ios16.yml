@@ -63,7 +63,11 @@ jobs:
               resolveService(requested) { [weak self] resolved in
                   self?.perform {
                       guard let self, self.attemptID == attemptID else { return }
-                      guard let resolved else { self.updateState(.failed); return }
+                      guard let resolved else {
+                          self.diagnostics.log(.warning, category: .transport, message: "service_resolution_failed", fields: ["event": "service_resolution_failed"])
+                          self.updateState(.failed)
+                          return
+                      }
                       open(resolved)
                   }
               }
@@ -141,13 +145,18 @@ jobs:
           #    options) without the forced cast that trapped on iOS 16.5.
           a = src.index('        let controlOptions = parameters.copy().defaultProtocolStack.transportProtocol as! NWProtocolQUIC.Options')
           b = src.index('        group = connectionGroup', a)
-          src = src[:a] + '''        guard let controlOptions = parameters.copy().defaultProtocolStack.transportProtocol as? NWProtocolQUIC.Options else {
-              connectionGroup.cancel()
-              updateState(.failed)
-              return
+          src = src[:a] + '''        // iOS 16.5 exposes no QUIC options on a copied protocol stack, so fall
+          // back to the tunnel options, which are already bidirectional and
+          // stream-based there.
+          let controlOptions: NWProtocolQUIC.Options
+          if let copied = parameters.copy().defaultProtocolStack.transportProtocol as? NWProtocolQUIC.Options {
+              copied.direction = .bidirectional
+              copied.isDatagram = false
+              controlOptions = copied
+          } else {
+              diagnostics.log(.warning, category: .transport, message: "control_options_fallback", fields: ["event": "control_options_fallback"])
+              controlOptions = quicOptions
           }
-          controlOptions.direction = .bidirectional
-          controlOptions.isDatagram = false
           ''' + src[b:]
 
           assert 'as! NWProtocolQUIC.Options' not in src
