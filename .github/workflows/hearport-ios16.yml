@@ -12,16 +12,16 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     steps:
-      - name: Download build 10001 symbols
+      - name: Download build 10002 symbols
         id: previous
         continue-on-error: true
         uses: actions/download-artifact@v5
         with:
           github-token: ${{ github.token }}
-          run-id: 51041301517
+          run-id: 51047950232
           name: HearPort-iOS16-USB
           path: ${{ runner.temp }}/previous
-      - name: Symbolicate build 10001 (look here for crash line)
+      - name: Symbolicate build 10002 crash frames
         if: steps.previous.outcome == 'success'
         continue-on-error: true
         run: |
@@ -29,52 +29,129 @@ jobs:
           cd "$RUNNER_TEMP/previous"
           ditto -x -k Symbols.zip .
           dwarf=dSYMs/HearPort.app.dSYM/Contents/Resources/DWARF/HearPort
-          xcrun dwarfdump --uuid "$dwarf" | grep -i '56d0845a-4f98-3cb9-b86c-dba1324bf21a'
-          xcrun atos -arch arm64 -o "$dwarf" -l 0x100a50000 0x100b8ce48 0x100baa0f8 0x100b2f318 | tee -a "$GITHUB_STEP_SUMMARY"
+          xcrun dwarfdump --uuid "$dwarf" | grep -i '151d33dd-d8bd-306e-8363-c8b5b0e9eabb'
+          xcrun atos -arch arm64 -o "$dwarf" -l 0x100650000 0x10078c9b4 0x1007aa148 0x10072f318 | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v5
         with:
           repository: lsy223622/HearPort
           ref: a38da6104bae55da33eabbc743ed80d0c54ea1e6
           persist-credentials: false
-      - name: Apply experimental iOS 16 transport patch
+      - name: Apply experimental iOS 16 transport patch (V3)
         run: |
           python3 - <<'PY'
           from pathlib import Path
           p = Path('ios/HearPortReceiver/Sources/HearPortReceiver/QuicReceiver.swift')
           src = p.read_text()
+
+          # 1) Split connect() into connect() + openTunnel() and resolve Bonjour
+          #    service endpoints to a concrete host/port on iOS 16. Creating a
+          #    multiplex group directly from a .service endpoint traps inside
+          #    Network.framework on iOS 16.5.
+          a = src.index('        let endpoint = suppliedEndpoint ?? NWEndpoint.hostPort(')
+          b = src.index('        let quicOptions = NWProtocolQUIC.Options(alpn: [Self.alpn])')
+          src = src[:a] + '''        let requested = suppliedEndpoint ?? NWEndpoint.hostPort(
+              host: NWEndpoint.Host(host),
+              port: NWEndpoint.Port(rawValue: port)!
+          )
+          let open: (NWEndpoint) -> Void = { [weak self] resolved in
+              guard let self else { return }
+              self.openTunnel(to: resolved, host: host, port: port, policyName: policyName, tlsPolicy: tlsPolicy, attemptID: attemptID)
+          }
+          if #available(iOS 17.0, *) {
+              open(requested)
+          } else if case .service = requested {
+              resolveService(requested) { [weak self] resolved in
+                  self?.perform {
+                      guard let self, self.attemptID == attemptID else { return }
+                      guard let resolved else { self.updateState(.failed); return }
+                      open(resolved)
+                  }
+              }
+          } else {
+              open(requested)
+          }
+          }
+
+          private final class EndpointResolutionGate: @unchecked Sendable {
+              private let lock = NSLock()
+              private var used = false
+              func trySet() -> Bool {
+                  lock.lock(); defer { lock.unlock() }
+                  if used { return false }
+                  used = true
+                  return true
+              }
+          }
+
+          private func resolveService(
+              _ endpoint: NWEndpoint,
+              completion: @escaping (NWEndpoint?) -> Void
+          ) {
+              let probe = NWConnection(to: endpoint, using: .udp)
+              let gate = EndpointResolutionGate()
+              let finish: (NWEndpoint?) -> Void = { resolved in
+                  guard gate.trySet() else { return }
+                  probe.cancel()
+                  completion(resolved)
+              }
+              probe.stateUpdateHandler = { state in
+                  switch state {
+                  case .ready:
+                      if let remote = probe.currentPath?.remoteEndpoint, case let .hostPort(host, port) = remote {
+                          finish(.hostPort(host: host, port: port))
+                      } else {
+                          finish(nil)
+                      }
+                  case .failed, .cancelled:
+                      finish(nil)
+                  default:
+                      break
+                  }
+              }
+              probe.start(queue: queue)
+              queue.asyncAfter(deadline: .now() + 5) { finish(nil) }
+          }
+
+          private func openTunnel(
+              to endpoint: NWEndpoint,
+              host: String,
+              port: UInt16,
+              policyName: String,
+              tlsPolicy: TLSIdentityPolicy,
+              attemptID: UUID
+          ) {
+          ''' + src[b:]
+
+          # 2) Keep the V1/V2 datagram workaround for iOS 16.
           a = src.index('        quicOptions.isDatagram = true')
           b = src.index('        quicOptions.initialMaxStreamsUnidirectional', a)
-          patch = '''        // Experimental iOS 16 workaround (2026-12-22): create a stream-based
-                  // multiplex group for reliable USB audio without datagram negotiation.
-                  if #available(iOS 17.0, *) {
-                      quicOptions.isDatagram = true
-                      quicOptions.maxDatagramFrameSize = 65_535
-                  } else {
-                      quicOptions.isDatagram = false
-                      if audioMode != .reliable {
-                          quicOptions.maxDatagramFrameSize = 65_535
-                      }
-                  }
-          '''
-          src = src[:a] + patch + src[b:]
+          src = src[:a] + '''        // Experimental iOS 16 workaround (2026-12-22): stream-based tunnel.
+          if #available(iOS 17.0, *) {
+              quicOptions.isDatagram = true
+              quicOptions.maxDatagramFrameSize = 65_535
+          } else {
+              quicOptions.isDatagram = false
+              if audioMode != .reliable {
+                  quicOptions.maxDatagramFrameSize = 65_535
+              }
+          }
+          ''' + src[b:]
+
+          # 3) Restore upstream control-stream semantics (a copy of the tunnel
+          #    options) without the forced cast that trapped on iOS 16.5.
           a = src.index('        let controlOptions = parameters.copy().defaultProtocolStack.transportProtocol as! NWProtocolQUIC.Options')
           b = src.index('        group = connectionGroup', a)
-          patch = '''        let controlOptions: NWProtocolQUIC.Options
-                  if #available(iOS 17.0, *) {
-                      guard let copied = parameters.copy().defaultProtocolStack.transportProtocol as? NWProtocolQUIC.Options else {
-                          connectionGroup.cancel()
-                          updateState(.failed)
-                          return
-                      }
-                      copied.direction = .bidirectional
-                      copied.isDatagram = false
-                      controlOptions = copied
-                  } else {
-                      // Already bidirectional and stream-based, with the original TLS policy.
-                      controlOptions = quicOptions
-                  }
-          '''
-          p.write_text(src[:a] + patch + src[b:])
+          src = src[:a] + '''        guard let controlOptions = parameters.copy().defaultProtocolStack.transportProtocol as? NWProtocolQUIC.Options else {
+              connectionGroup.cancel()
+              updateState(.failed)
+              return
+          }
+          controlOptions.direction = .bidirectional
+          controlOptions.isDatagram = false
+          ''' + src[b:]
+
+          assert 'as! NWProtocolQUIC.Options' not in src
+          p.write_text(src)
           PY
           git diff --check
           git diff
