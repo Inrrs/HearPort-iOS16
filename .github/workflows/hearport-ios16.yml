@@ -6,11 +6,31 @@ on:
     paths: ['.github/workflows/hearport-ios16.yml']
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 45
     steps:
+      - name: Download build 10001 symbols
+        id: previous
+        continue-on-error: true
+        uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51041301517
+          name: HearPort-iOS16-USB
+          path: ${{ runner.temp }}/previous
+      - name: Symbolicate build 10001 (look here for crash line)
+        if: steps.previous.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/previous"
+          ditto -x -k Symbols.zip .
+          dwarf=dSYMs/HearPort.app.dSYM/Contents/Resources/DWARF/HearPort
+          xcrun dwarfdump --uuid "$dwarf" | grep -i '56d0845a-4f98-3cb9-b86c-dba1324bf21a'
+          xcrun atos -arch arm64 -o "$dwarf" -l 0x100a50000 0x100b8ce48 0x100baa0f8 0x100b2f318 | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v5
         with:
           repository: lsy223622/HearPort
@@ -34,6 +54,24 @@ jobs:
                       if audioMode != .reliable {
                           quicOptions.maxDatagramFrameSize = 65_535
                       }
+                  }
+          '''
+          src = src[:a] + patch + src[b:]
+          a = src.index('        let controlOptions = parameters.copy().defaultProtocolStack.transportProtocol as! NWProtocolQUIC.Options')
+          b = src.index('        group = connectionGroup', a)
+          patch = '''        let controlOptions: NWProtocolQUIC.Options
+                  if #available(iOS 17.0, *) {
+                      guard let copied = parameters.copy().defaultProtocolStack.transportProtocol as? NWProtocolQUIC.Options else {
+                          connectionGroup.cancel()
+                          updateState(.failed)
+                          return
+                      }
+                      copied.direction = .bidirectional
+                      copied.isDatagram = false
+                      controlOptions = copied
+                  } else {
+                      // Already bidirectional and stream-based, with the original TLS policy.
+                      controlOptions = quicOptions
                   }
           '''
           p.write_text(src[:a] + patch + src[b:])
