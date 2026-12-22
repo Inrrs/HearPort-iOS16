@@ -36,7 +36,7 @@ jobs:
           repository: lsy223622/HearPort
           ref: a38da6104bae55da33eabbc743ed80d0c54ea1e6
           persist-credentials: false
-      - name: Apply experimental iOS 16 transport patch (V3)
+      - name: Apply experimental iOS 16 transport patch (V6)
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -174,6 +174,53 @@ jobs:
           }
           guard let control else {
           ''' + src[b:]
+
+          # 5) iOS 16.5 opens the control stream at the QUIC level (the Windows
+          #    sender logs quic_peer_stream_started accepted=1) but the stream
+          #    never reports .ready, so the session never sends ConnectRequest.
+          #    Treat the stream as usable immediately and let Network.framework
+          #    buffer the first write; log write delivery so a refused send is
+          #    visible in the diagnostics.
+          import re
+          m = re.search(r'        control\.start\(queue: queue\)\n        receiveControl\(on: control\)\n', src)
+          assert m is not None, 'control start anchor not found'
+          b = m.end()
+          block = (
+              '        // iOS 16.5: the peer accepts the stream but .ready never arrives.\n'
+              '        if #available(iOS 17.0, *) {\n'
+              '        } else if !controlReady {\n'
+              '            controlReady = true\n'
+              '            diagnostics.log(\n'
+              '                .info,\n'
+              '                category: .transport,\n'
+              '                message: "control_ready_forced",\n'
+              '                fields: ["event": "control_ready_forced"]\n'
+              '            )\n'
+              '            onControlStreamCreated?()\n'
+              '            updateReadyIfPossible()\n'
+              '        }\n'
+          )
+          src = src[:b] + block + src[b:]
+
+          m = re.search(r'( *)completion: \.contentProcessed \{ error in\n *completion\(error\)\n *\}\)', src)
+          assert m is not None, 'control send anchor not found'
+          indent = m.group(1)
+          replacement = (
+              indent + 'completion: .contentProcessed { error in\n'
+              + indent + '    HearPortDiagnostics.shared.log(\n'
+              + indent + '        error == nil ? .debug : .warning,\n'
+              + indent + '        category: .control,\n'
+              + indent + '        message: error == nil ? "control_write_delivered" : "control_write_failed",\n'
+              + indent + '        fields: [\n'
+              + indent + '            "event": error == nil ? "control_write_delivered" : "control_write_failed",\n'
+              + indent + '            "error": error.map { "\\($0)" } ?? "none"\n'
+              + indent + '        ]\n'
+              + indent + '    )\n'
+              + indent + '    completion(error)\n'
+              + indent + '})'
+          )
+          src = src[:m.start()] + replacement + src[m.end():]
+          assert 'control_ready_forced' in src and 'control_write_delivered' in src
 
           assert 'as! NWProtocolQUIC.Options' not in src
           p.write_text(src)
