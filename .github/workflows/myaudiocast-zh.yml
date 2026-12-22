@@ -1,0 +1,261 @@
+name: Build MyAudioCast (中文版 IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - '.github/workflows/myaudiocast-zh.yml'
+
+jobs:
+  build-zh-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout upstream MyAudioCast v1.5.2
+        uses: actions/checkout@v4
+        with:
+          repository: irum0320/Audiocast
+          ref: v1.5.2
+          path: src
+
+      - name: Apply Chinese localization
+        working-directory: src
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          HANGUL = re.compile(r'[\uac00-\ud7a3\u1100-\u11ff\u3130-\u318f]')
+
+          PAIRS = [
+              # ---------- Info.plist 权限说明 ----------
+              ("PC 대시보드의 QR 코드를 스캔하여 간편하게 연결하기 위해 카메라 권한이 필요합니다.",
+               "需要相机权限，用于扫描电脑面板上的二维码以便快速连接。"),
+              ("같은 Wi-Fi의 PC를 자동으로 찾고 저지연 오디오를 수신하기 위해 로컬 네트워크 권한이 필요합니다.",
+               "需要本地网络权限，用于自动发现同一 Wi-Fi 下的电脑并接收低延迟音频。"),
+              ("블루투스 초저지연(HFP 보이스 채널) 모드 전환 시 오디오 경로 설정을 위해 권한이 필요합니다(마이크 녹음은 하지 않습니다).",
+               "切换到蓝牙超低延迟（HFP 语音通道）模式时需要此权限来配置音频通路（不会录音）。"),
+
+              # ---------- Models/Protocol.swift ----------
+              ("Opus (저지연 · 패킷 복구)", "Opus（低延迟 · 丢包恢复）"),
+              ("PCM 16-bit 무손실 (48kHz)", "PCM 16-bit 无损（48kHz）"),
+              ("Hi-Res 24-bit 무손실 (USB DAC · 최대 192kHz)", "Hi-Res 24-bit 无损（USB DAC · 最高 192kHz）"),
+              ("반응속도 최우선 (5ms 프레임 · 같은 Wi-Fi 권장)", "响应速度优先（5ms 帧 · 建议同一 Wi-Fi）"),
+              ("영상·일상 균형 (10ms 프레임 · 기본 추천)", "视频/日常均衡（10ms 帧 · 默认推荐）"),
+              ("끊김 방지 최우선 (20ms 프레임 · 외부망 권장)", "防断流优先（20ms 帧 · 建议外网）"),
+              ("스테레오 원음 유지 · 에어팟 iOS 게임모드 가속", "保留立体声原音 · 加速 AirPods iOS 游戏模式"),
+              ("약 70ms 지연 · 통화용 모노 음질로 전환", "约 70ms 延迟 · 切换为通话级单声道音质"),
+              ("재전송 없는 실시간 전송 · 차단 시 TCP 자동 전환", "无重传的实时传输 · 被拦截时自动切换 TCP"),
+              ("방화벽·외부망에서도 안정적인 WebSocket 전송", "在防火墙/外网环境下也稳定的 WebSocket 传输"),
+              ("고음질 (게임모드)", "高音质（游戏模式）"),
+              ("초저지연 (HFP)", "超低延迟（HFP）"),
+              ("UDP (저지연)", "UDP（低延迟）"),
+              ("TCP (안정)", "TCP（稳定）"),
+              ("특정 앱 제외", "排除指定应用"),
+              ("특정 앱만", "仅指定应用"),
+              ("PC 전체", "电脑全部声音"),
+              ("직접 연결", "直连"),
+              ("외부망", "外网"),
+              ("게임", "游戏"),
+              ("자동", "自动"),
+              ("음악", "音乐"),
+
+              # ---------- Network/AudioCastClient.swift ----------
+              ("PC 주소를 입력하거나 QR을 스캔하세요", "请输入电脑地址或扫描二维码"),
+              ("잘못된 주소 형식입니다", "地址格式不正确"),
+              ("네트워크 전환 감지", "检测到网络切换"),
+              ("연결 대기 중", "等待连接"),
+              ("경로로 전환 중...", "线路切换中..."),
+              ("재연결 대기 중...", "等待重连..."),
+              ("응답 시간 초과", "响应超时"),
+              ("서버 응답 없음", "服务器无响应"),
+              ("연결 해제됨", "已断开连接"),
+              ("연결 실패", "连接失败"),
+              ("연결 끊김", "连接已断开"),
+              ("연결 중...", "连接中..."),
+              ("재연결 중...", "重连中..."),
+              ("연결됨", "已连接"),
+              ("연결", "连接"),
+
+              # ---------- Views/ContentView.swift ----------
+              ("PC 대시보드 QR 스캔으로 바로 연결", "扫描电脑面板二维码直接连接"),
+              ("제어센터에서 공간 음향을 끄면 블루투스 지연이 ~100ms 줄어듭니다.", "在控制中心关闭空间音频后，蓝牙延迟可降低约 100ms。"),
+              ("IP 또는 외부망 터널 주소", "IP 或外网隧道地址"),
+              ("현재 PC 연결 해제", "断开当前电脑连接"),
+              ("PC 미디어 일시정지", "暂停电脑媒体"),
+              ("PC 미디어 재생", "播放电脑媒体"),
+              ("PC 오디오 수신 중", "正在接收电脑音频"),
+              ("캐릭터를 탭해보세요", "点一下角色试试"),
+              ("PC 연결 관리", "电脑连接管理"),
+              ("PC 연결 경로", "电脑连接路径"),
+              ("PC와 연결됨", "已连接电脑"),
+              ("PC 대기 중", "等待电脑"),
+              ("PC 음소거", "电脑静音"),
+              ("오디오 설정", "音频设置"),
+              ("주변 검색", "搜索附近设备"),
+              ("수신 중지", "停止接收"),
+              ("듣기 시작", "开始收听"),
+              ("QR 스캔", "扫描二维码"),
+              ("오프라인", "离线"),
+              ("포트", "端口"),
+              ("닫기", "关闭"),
+              (r"\(client.audioSourceName)만", r"仅 \(client.audioSourceName)"),
+              (r"\(client.audioSourceName) 제외", r"排除 \(client.audioSourceName)"),
+
+              # ---------- Views/SettingsSheetView.swift ----------
+              ("아이폰 측면 볼륨 버튼 외에 앱 자체 출력 게인을 별도로 조절할 수 있습니다.",
+               "除 iPhone 侧边音量键外，还可单独调节 App 自身的输出增益。"),
+              ("선택한 앱의 소리만 격리해 전송합니다. 카톡 알림음과 PC 음장·마스터 볼륨 간섭이 제거됩니다.",
+               "只隔离传输所选应用的声音，可消除聊天软件提示音以及电脑音效/主音量的干扰。"),
+              ("선택한 앱의 소리만 빼고 나머지 PC 소리를 전송합니다.",
+               "传输除所选应用之外的其余电脑声音。"),
+              ("다른 앱과 함께 재생을 끄면 잠금화면 및 에어팟 미디어 제어가 활성화됩니다.",
+               "关闭“与其他 App 一起播放”后，将启用锁屏与 AirPods 媒体控制。"),
+              ("Opus는 적은 데이터로 저지연·패킷 손실 복구(FEC)를 지원합니다.",
+               "Opus 以较少的数据量支持低延迟与丢包恢复（FEC）。"),
+              ("외부망·Tailscale 환경에서는 무손실 PCM(1.5Mbps) 대신 Opus 128~192kbps를 권장합니다.",
+               "在外网/Tailscale 环境下，建议使用 Opus 128~192kbps 代替无损 PCM（1.5Mbps）。"),
+              ("48kHz / 16-bit 스테레오 원음을 압축 없이 그대로 전송합니다.",
+               "不压缩，直接传输 48kHz / 16-bit 立体声原音。"),
+              ("Hi-Res 24-bit(최대 9.2Mbps)는 집 Wi-Fi + USB DAC 환경 전용입니다. 외부망에서는 Opus를 권장합니다.",
+               "Hi-Res 24-bit（最高 9.2Mbps）仅适用于家庭 Wi-Fi + USB DAC 环境；外网建议使用 Opus。"),
+              ("PC 사운드 장치의 원본 샘플레이트(최대 192kHz)를 24-bit 무손실로 전송합니다. USB DAC 연결 시 iOS가 네이티브 샘플레이트로 출력합니다.",
+               "以 24-bit 无损传输电脑声卡的原始采样率（最高 192kHz）；连接 USB DAC 时 iOS 会以原生采样率输出。"),
+              ("외부망 터널 연결 시에는 WebSocket(WSS)으로 자동 전송됩니다.",
+               "使用外网隧道连接时，将自动通过 WebSocket（WSS）传输。"),
+              ("PC에서 나는 모든 소리를 전송합니다.", "传输电脑发出的所有声音。"),
+              ("재생 중인 PC 앱 없음", "没有正在播放的电脑应用"),
+              ("PC 앱 목록 새로고침", "刷新电脑应用列表"),
+              ("연결 해제 시 PC 미디어 일시정지", "断开连接时暂停电脑媒体"),
+              ("다른 앱 소리와 함께 재생", "与其他 App 声音一起播放"),
+              ("실시간 수신 비트레이트", "实时接收码率"),
+              ("패킷 복구 (FEC) / 끊김", "丢包恢复（FEC）/ 断流"),
+              ("iOS 오디오 출력 지연", "iOS 音频输出延迟"),
+              ("블루투스 지연 최적화", "蓝牙延迟优化"),
+              ("앱 출력 볼륨", "App 输出音量"),
+              ("PC 오디오 소스", "电脑音频来源"),
+              ("네트워크 전송", "网络传输"),
+              ("현재 전송 상태", "当前传输状态"),
+              ("출력 샘플레이트", "输出采样率"),
+              ("왕복 지연 (RTT)", "往返延迟（RTT）"),
+              ("앱 지터 버퍼", "App 抖动缓冲"),
+              ("저장된 PC 경로", "已保存的电脑线路"),
+              ("외부망 터널", "外网隧道"),
+              ("오디오 코덱", "音频编码"),
+              ("전송 프로토콜", "传输协议"),
+              ("블루투스 프로필", "蓝牙配置"),
+              ("실시간 진단", "实时诊断"),
+              ("전송 포맷", "传输格式"),
+              ("출력 장치", "输出设备"),
+              ("캡처 범위", "捕获范围"),
+              ("대상 앱", "目标应用"),
+              ("비트레이트", "码率"),
+              ("자동 재연결", "自动重连"),
+              ("WSS 외부 터널", "WSS 外网隧道"),
+              ("TCP 자동 전환", "已自动切换 TCP"),
+              ("UDP 연결 중", "UDP 连接中"),
+              ("UDP 활성", "UDP 已启用"),
+              ("새로고침", "刷新"),
+              ("(재생 중)", "（播放中）"),
+              ("미등록", "未记录"),
+              ("음질", "音质"),
+              ("동작", "行为"),
+              ("완료", "完成"),
+
+              # ---------- Views/PixelStageView.swift ----------
+              ("연결FX", "连接特效"),
+              ("해제FX", "断开特效"),
+              ("배경", "背景"),
+
+              # ---------- Views/QRScannerView.swift ----------
+              ("카메라 권한이 필요합니다.", "需要相机权限。"),
+              ("설정에서 카메라 접근을 허용해 주세요.", "请在设置中允许访问相机。"),
+              ("카메라 권한이 거부되었습니다.", "相机权限已被拒绝。"),
+              ("설정에서 허용하거나 주소를 직접 입력해 주세요.", "请在设置中允许，或直接输入地址。"),
+              ("카메라를 사용할 수 없습니다.", "无法使用相机。"),
+              ("주소를 직접 입력해 주세요.", "请直接输入地址。"),
+              ("QR 인식을 초기화할 수 없습니다.", "无法初始化二维码识别。"),
+
+              # ---------- Audio/NowPlayingManager.swift ----------
+              ("PC 오디오 스트리밍 중", "正在接收电脑音频"),
+          ]
+
+          PAIRS.sort(key=lambda kv: len(kv[0]), reverse=True)
+
+          def literals(text, is_plist):
+              if is_plist:
+                  return re.findall(r"<string>(.*?)</string>", text, re.S)
+              return re.findall(r'"(?:[^"\\\n]|\\.)*"', text)
+
+          root = pathlib.Path("ios/MyAudioCast")
+          targets = sorted(root.rglob("*.swift"))
+          targets.append(root / "Info.plist")
+
+          missing = [p for p in targets if not p.exists()]
+          for p in missing:
+              print("MISSING FILE:", p)
+              sys.exit(1)
+
+          for path in targets:
+              is_plist = path.suffix == ".plist"
+              text = path.read_text(encoding="utf-8")
+              original = text
+              for ko, zh in PAIRS:
+                  text = text.replace(ko, zh)
+              text = re.sub(
+                  r"(<key>CFBundleDevelopmentRegion</key>\s*<string>)ko(</string>)",
+                  r"\1zh_CN\2",
+                  text,
+              )
+              build_no = str(10000 + int(os.environ.get("GITHUB_RUN_NUMBER", "0")))
+              text = re.sub(
+                  r"(<key>CFBundleVersion</key>\s*<string>)\d+(</string>)",
+                  lambda m: m.group(1) + build_no + m.group(2),
+                  text,
+              )
+              if text != original:
+                  path.write_text(text, encoding="utf-8")
+                  print("patched:", path)
+
+              for lit in literals(text, is_plist):
+                  if HANGUL.search(lit):
+                      print("REMAINING KOREAN in", path, "->", lit)
+                      sys.exit(1)
+
+          print("localization complete, no Korean left")
+          PY
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: src/ios
+        run: xcodegen generate
+
+      - name: Build unsigned Release app
+        run: |
+          xcodebuild \
+            -project src/ios/MyAudioCast.xcodeproj \
+            -scheme MyAudioCast \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/MyAudioCast.app dist/Payload/
+          cd dist && zip -r ../MyAudioCast-zh-unsigned.ipa Payload
+
+      - name: Upload MyAudioCast-zh-unsigned.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyAudioCast-zh-unsigned-ipa
+          path: MyAudioCast-zh-unsigned.ipa
+          retention-days: 30
